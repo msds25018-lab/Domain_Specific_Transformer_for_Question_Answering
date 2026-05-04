@@ -21,7 +21,8 @@ import random
 import numpy as np
 from torch.utils.data import DataLoader
 from data_utils import collate_fn, get_dataloader
-from transformers import AdamW, get_linear_schedule_with_warmup
+from torch.optim import AdamW
+from transformers import get_scheduler
 import matplotlib.pyplot as plt
 from nltk.translate.bleu_score import sentence_bleu, SmoothingFunction
 
@@ -56,8 +57,15 @@ class Trainer:
 
     def _setup_optimizer(self, total_steps):
         optimizer = AdamW(self.model.parameters(), lr=3e-4, weight_decay=1e-2)
-        scheduler = get_linear_schedule_with_warmup(optimizer, num_warmup_steps=200, num_training_steps=total_steps)
+        # use transformers.get_scheduler to create a linear warmup + decay schedule
+        scheduler = get_scheduler(
+            name="linear",
+            optimizer=optimizer,
+            num_warmup_steps=200,
+            num_training_steps=total_steps
+        )
         return optimizer, scheduler
+
 
     def _compute_loss(self, logits, labels):
         """
