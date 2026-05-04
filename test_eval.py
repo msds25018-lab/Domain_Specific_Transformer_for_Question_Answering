@@ -1,105 +1,249 @@
 """
 test_eval.py
 
-Interactive evaluation and generation utilities.
+Interactive inference — run this AFTER training with main.py.
+Loads best_model.pt and lets you type questions and receive generated answers.
+NO re-training is needed.
 
- - Loads a saved checkpoint (best_model.pt)
- - Accepts a question (title + body) from stdin or function call
- - Preprocesses and tokenizes input using the same tokenizer used in training
- - Generates an answer using top-k / top-p sampling and temperature
- - Prints the generated answer
+Usage:
+    python test_eval.py
+    python test_eval.py --model_path outputs/best_model.pt
+    python test_eval.py --top_k 40 --top_p 0.92 --temperature 0.7
 
-Why:
- - The assignment requires an interactive script to accept a question and generate an answer.
- - We provide sampling strategies (top-k, top-p) to produce diverse outputs.
+How it works:
+    1. Loads the checkpoint (model weights + architecture config + tokenizer)
+    2. Reconstructs TransformerLM exactly using the saved config
+    3. Enters an interactive loop:
+         - You type a question title (required) and description (optional)
+         - The model generates an answer via top-k / top-p sampling
+         - Type 'quit' or press Enter on an empty title to exit
 """
 
-import torch
-import torch.nn.functional as F
 import os
-from data_utils import strip_html_keep_code, get_tokenizer
+import sys
+import argparse
+import torch
 
-def top_k_top_p_filtering(logits, top_k=0, top_p=0.0, filter_value=-float("Inf")):
-    """
-    Filter a distribution of logits using top-k and/or nucleus (top-p) filtering
-    """
-    top_k = min(top_k, logits.size(-1))
-    if top_k > 0:
-        # Remove all tokens with a probability less than the top-k tokens
-        indices_to_remove = logits < torch.topk(logits, top_k)[0][..., -1, None]
-        logits[indices_to_remove] = filter_value
+# ─────────────────────────────────────────────────────────────────────────────
+#  INFERENCE CONFIG  — edit here or pass as CLI arguments
+# ─────────────────────────────────────────────────────────────────────────────
+INFER_CONFIG = {
+    "model_path":      "outputs/best_model.pt",
+    "max_new_tokens":  150,      # max answer tokens to generate
+    "temperature":     0.8,      # < 1 = sharper / more focused
+    "top_k":           50,       # keep top-k logits (0 = disabled)
+    "top_p":           0.92,     # nucleus sampling threshold
+    "max_prompt_len":  128,      # max tokens reserved for the question
+}
+# ─────────────────────────────────────────────────────────────────────────────
 
-    if top_p > 0.0:
-        sorted_logits, sorted_indices = torch.sort(logits, descending=True)
-        cumulative_probs = torch.softmax(sorted_logits, dim=-1).cumsum(dim=-1)
-        # Remove tokens with cumulative probability above top_p
-        sorted_indices_to_remove = cumulative_probs > top_p
-        # Shift the indices to the right to keep the first token above the threshold
-        sorted_indices_to_remove[..., 1:] = sorted_indices_to_remove[..., :-1].clone()
-        sorted_indices_to_remove[..., 0] = 0
-        indices_to_remove = sorted_indices[sorted_indices_to_remove]
-        logits[indices_to_remove] = filter_value
-    return logits
 
-def generate_answer(model, tokenizer, device, input_text, max_len=128, top_k=50, top_p=0.9, temperature=0.8):
+def parse_args():
+    parser = argparse.ArgumentParser(description="Q&A Interactive Inference")
+    parser.add_argument("--model_path",     default=None)
+    parser.add_argument("--max_new_tokens", type=int,   default=None)
+    parser.add_argument("--temperature",    type=float, default=None)
+    parser.add_argument("--top_k",          type=int,   default=None)
+    parser.add_argument("--top_p",          type=float, default=None)
+    parser.add_argument("--max_prompt_len", type=int,   default=None)
+    return parser.parse_args()
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+#  Load model from checkpoint
+# ─────────────────────────────────────────────────────────────────────────────
+
+def load_checkpoint(checkpoint_path: str, device: str):
     """
-    Autoregressive generation loop using sampling.
-    - input_text: preprocessed question text (already wrapped with start/end tokens)
+    Load TransformerLM and tokenizer from a checkpoint saved by Trainer.
+
+    The checkpoint stores model_config (all architecture hyperparameters)
+    so the model can be reconstructed exactly — no hardcoded values.
+
+    Returns (model, tokenizer).
     """
+    if not os.path.isfile(checkpoint_path):
+        print(f"[test_eval] ERROR: checkpoint not found at '{checkpoint_path}'")
+        print("  → Run  python main.py  first to train and save the model.")
+        sys.exit(1)
+
+    print(f"[test_eval] Loading checkpoint: {checkpoint_path}")
+    ckpt = torch.load(checkpoint_path, map_location=device, weights_only=False)
+
+    # ── Reconstruct model from saved config ──────────────────────────────────
+    cfg = ckpt["model_config"]   # saved by Trainer._save_checkpoint()
+    print(f"[test_eval] Architecture config from checkpoint:")
+    for k, v in cfg.items():
+        print(f"  {k:<16s}: {v}")
+
+    from model import TransformerLM
+    model = TransformerLM(
+        vocab_size   = cfg["vocab_size"],
+        d_model      = cfg["d_model"],
+        nhead        = cfg["nhead"],
+        num_layers   = cfg["num_layers"],
+        d_ff         = cfg["d_ff"],
+        max_len      = cfg.get("max_len", 256),
+        dropout      = cfg.get("dropout", 0.1),
+        pad_token_id = cfg["pad_token_id"],
+    ).to(device)
+
+    model.load_state_dict(ckpt["model_state_dict"])
     model.eval()
-    # Tokenize input
-    enc = tokenizer.encode(input_text, return_tensors="pt", truncation=True, max_length=tokenizer.model_max_length)
-    input_ids = enc.to(device)
-    generated = input_ids
-    with torch.no_grad():
-        for _ in range(max_len):
-            attention_mask = torch.ones_like(generated).to(device)
-            logits = model(generated, attention_mask)  # (batch=1, seq_len, vocab)
-            next_token_logits = logits[:, -1, :] / max(temperature, 1e-8)
-            filtered_logits = top_k_top_p_filtering(next_token_logits.squeeze(0), top_k=top_k, top_p=top_p)
-            probs = F.softmax(filtered_logits, dim=-1)
-            next_token = torch.multinomial(probs, num_samples=1).unsqueeze(0)  # shape (1,1)
-            generated = torch.cat((generated, next_token), dim=1)
-            # Stop if EOS token produced
-            if next_token.item() == tokenizer.eos_token_id:
-                break
-    output_ids = generated[0].cpu().tolist()
-    output_text = tokenizer.decode(output_ids, skip_special_tokens=True)
-    return output_text
 
-def interactive_generate(model_path, tokenizer, device="cuda", max_len=128):
+    tokenizer = ckpt["tokenizer"]
+    params    = sum(p.numel() for p in model.parameters())
+    print(f"[test_eval] Model loaded. Params: {params:,} | "
+          f"Vocab: {cfg['vocab_size']:,}\n")
+    return model, tokenizer
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+#  Build prompt tokens from user input
+# ─────────────────────────────────────────────────────────────────────────────
+
+def build_prompt(
+    title:          str,
+    body:           str,
+    tokenizer,
+    max_prompt_len: int,
+) -> torch.Tensor:
     """
-    Load model checkpoint and run an interactive loop.
+    Construct the question prefix the model will condition on:
+        <START> <BOS> cleaned_question [SEP]
+
+    The model then generates everything that comes after [SEP].
     """
-    if not os.path.exists(model_path):
-        print(f"Model checkpoint not found at {model_path}. Please train first.")
-        return
-    checkpoint = torch.load(model_path, map_location=device)
-    # The saved checkpoint contains model_state_dict; we assume the model architecture is the same
-    # The caller should pass a model instance or we can attempt to reconstruct; for simplicity,
-    # we expect the user to pass a model instance in memory. If not, this function will attempt to
-    # load the state dict into a model with matching architecture.
-    # For interactive usage from main.py, the model is already in memory and trainer saved the state dict.
-    # Here we simply prompt the user for input and rely on the model being loaded externally.
-    print("Interactive generation. Type your question (title + body). Type 'quit' to exit.")
+    from data_utils import clean_text, START_TOKEN
+
+    bos = tokenizer.bos_token or "[BOS]"
+    sep = tokenizer.sep_token or "[SEP]"
+
+    question = clean_text(title)
+    if body.strip():
+        question = question + " " + clean_text(body)
+
+    prompt = f"{START_TOKEN} {bos} {question} {sep}"
+
+    enc = tokenizer(
+        prompt,
+        max_length     = max_prompt_len,
+        truncation     = True,
+        return_tensors = "pt",
+    )
+    return enc["input_ids"]   # (1, prompt_len)
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+#  Extract answer from generated sequence
+# ─────────────────────────────────────────────────────────────────────────────
+
+def extract_answer(
+    generated_ids: torch.Tensor,
+    prompt_len:    int,
+    tokenizer,
+) -> str:
+    """
+    Decode only the newly generated tokens (after the prompt).
+    Strips EOS and special tokens, returns clean answer text.
+    Falls back to raw decode if skip_special_tokens strips everything,
+    so you always see what the model produced.
+    """
+    new_ids = generated_ids[0, prompt_len:].tolist()
+
+    if not new_ids:
+        return "(model generated 0 new tokens — prompt may be too long)"
+
+    # Truncate at EOS if present
+    eos_id = tokenizer.eos_token_id
+    if eos_id is not None and eos_id in new_ids:
+        new_ids = new_ids[: new_ids.index(eos_id)]
+
+    # Try clean decode first
+    answer = tokenizer.decode(new_ids, skip_special_tokens=True).strip()
+    if answer:
+        return answer
+
+    # Fallback: decode without stripping so you can see what was generated
+    raw = tokenizer.decode(new_ids, skip_special_tokens=False).strip()
+    if raw:
+        return f"[raw tokens] {raw}"
+
+    return "(no readable answer — model may need more training epochs)"
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+#  Interactive loop
+# ─────────────────────────────────────────────────────────────────────────────
+
+def run_interactive(model, tokenizer, device: str, cfg: dict):
+    print("=" * 65)
+    print("  Stack Overflow Q&A — Interactive Inference")
+    print("  Type your question below. Enter 'quit' to exit.")
+    print("=" * 65)
+
     while True:
-        user_input = input("\nQuestion: ")
-        if user_input.strip().lower() in ("quit", "exit"):
+        print("\n" + "─" * 65)
+        title = input("Question title  : ").strip()
+
+        if not title or title.lower() in ("quit", "exit", "q"):
+            print("Exiting. Goodbye!")
             break
-        # Basic cleaning similar to training
-        cleaned = strip_html_keep_code(user_input.lower(), preserve_code=False)
-        start_token = "<yourname_Rollnumber>"
-        end_token = "</yourname_Rollnumber>"
-        seq = f"{start_token} {cleaned} {end_token}"
-        # Load model state into a model instance if needed
-        # For simplicity, assume the model object is available in the calling context (main.py).
-        # If not, the user should modify this function to reconstruct the model architecture before loading.
-        print("Generating answer (this may take a few seconds)...")
-        # Attempt to load model into a new instance if checkpoint contains state dict only
-        # We will try to infer vocab size from tokenizer
-        from model import SmallTransformer
-        model = SmallTransformer(vocab_size=tokenizer.vocab_size, d_model=256, n_heads=4, num_layers=4, d_ff=1024, max_len=tokenizer.model_max_length)
-        model.load_state_dict(checkpoint["model_state_dict"])
-        model.to(device)
-        answer = generate_answer(model, tokenizer, device, seq, max_len=max_len, top_k=50, top_p=0.9, temperature=0.8)
-        print("\nGenerated Answer:\n", answer)
+
+        body = input("Description     : ").strip()
+
+        # Build prompt
+        prompt_ids = build_prompt(
+            title, body, tokenizer, cfg["max_prompt_len"]
+        ).to(device)
+        prompt_len = prompt_ids.shape[1]
+
+        print("\n[Generating …]")
+        try:
+            generated = model.generate(
+                input_ids      = prompt_ids,
+                max_new_tokens = cfg["max_new_tokens"],
+                temperature    = cfg["temperature"],
+                top_k          = cfg["top_k"],
+                top_p          = cfg["top_p"],
+                eos_token_id   = tokenizer.eos_token_id,
+            )
+        except Exception as e:
+            print(f"[ERROR during generation] {e}")
+            continue
+
+        answer = extract_answer(generated, prompt_len, tokenizer)
+        print(f"\nAnswer:\n  {answer}")
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+#  Entry point
+# ─────────────────────────────────────────────────────────────────────────────
+
+def main():
+    args = parse_args()
+
+    if args.model_path:                     INFER_CONFIG["model_path"]      = args.model_path
+    if args.max_new_tokens is not None:     INFER_CONFIG["max_new_tokens"]  = args.max_new_tokens
+    if args.temperature    is not None:     INFER_CONFIG["temperature"]     = args.temperature
+    if args.top_k          is not None:     INFER_CONFIG["top_k"]           = args.top_k
+    if args.top_p          is not None:     INFER_CONFIG["top_p"]           = args.top_p
+    if args.max_prompt_len is not None:     INFER_CONFIG["max_prompt_len"]  = args.max_prompt_len
+
+    device = "cuda" if torch.cuda.is_available() else "cpu"
+    print(f"[test_eval] Device: {device}")
+    if device == "cuda":
+        print(f"[test_eval] GPU: {torch.cuda.get_device_name(0)}")
+
+    print(f"\n[test_eval] Generation settings:")
+    for k, v in INFER_CONFIG.items():
+        if k != "model_path":
+            print(f"  {k:<20s}: {v}")
+    print()
+
+    model, tokenizer = load_checkpoint(INFER_CONFIG["model_path"], device)
+    run_interactive(model, tokenizer, device, INFER_CONFIG)
+
+
+if __name__ == "__main__":
+    main()
