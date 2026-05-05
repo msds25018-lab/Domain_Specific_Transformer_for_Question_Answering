@@ -24,18 +24,19 @@ import sys
 import argparse
 import torch
 
-# ─────────────────────────────────────────────────────────────────────────────
-#  INFERENCE CONFIG  — edit here or pass as CLI arguments
-# ─────────────────────────────────────────────────────────────────────────────
+
 INFER_CONFIG = {
     "model_path":      "outputs/best_model.pt",
-    "max_new_tokens":  150,      # max answer tokens to generate
-    "temperature":     0.8,      # < 1 = sharper / more focused
-    "top_k":           50,       # keep top-k logits (0 = disabled)
-    "top_p":           0.92,     # nucleus sampling threshold
-    "max_prompt_len":  128,      # max tokens reserved for the question
+    "max_new_tokens":  150,
+    "temperature":     0.6,      # uses ----  adjusted_logit = raw_logit / temperature , 
+                                 # for probabilites of next word for no raw output
+    
+    "top_k":           40,
+    "top_p":           0.90,
+    
+    "max_prompt_len":  128,
 }
-# ─────────────────────────────────────────────────────────────────────────────
+
 
 
 def parse_args():
@@ -49,19 +50,9 @@ def parse_args():
     return parser.parse_args()
 
 
-# ─────────────────────────────────────────────────────────────────────────────
-#  Load model from checkpoint
-# ─────────────────────────────────────────────────────────────────────────────
 
-def load_checkpoint(checkpoint_path: str, device: str):
-    """
-    Load TransformerLM and tokenizer from a checkpoint saved by Trainer.
-
-    The checkpoint stores model_config (all architecture hyperparameters)
-    so the model can be reconstructed exactly — no hardcoded values.
-
-    Returns (model, tokenizer).
-    """
+def load_checkpoint(checkpoint_path: str, device: str): #uses the ebst checkpoint
+    
     if not os.path.isfile(checkpoint_path):
         print(f"[test_eval] ERROR: checkpoint not found at '{checkpoint_path}'")
         print("  → Run  python main.py  first to train and save the model.")
@@ -145,31 +136,57 @@ def extract_answer(
 ) -> str:
     """
     Decode only the newly generated tokens (after the prompt).
-    Strips EOS and special tokens, returns clean answer text.
-    Falls back to raw decode if skip_special_tokens strips everything,
-    so you always see what the model produced.
+
+    We do NOT use skip_special_tokens=True because [code] was registered
+    as a special token and would be stripped — but it's meaningful content
+    ("the answer contains a code snippet here").
+
+    Instead we manually remove only structural tokens (BOS, EOS, SEP, PAD,
+    boundary tokens) while keeping [code] in the output.
     """
+    from data_utils import START_TOKEN, END_TOKEN
+
     new_ids = generated_ids[0, prompt_len:].tolist()
 
     if not new_ids:
-        return "(model generated 0 new tokens — prompt may be too long)"
+        return "(model generated 0 tokens — try increasing max_new_tokens)"
 
-    # Truncate at EOS if present
+    # Truncate at EOS
     eos_id = tokenizer.eos_token_id
     if eos_id is not None and eos_id in new_ids:
         new_ids = new_ids[: new_ids.index(eos_id)]
 
-    # Try clean decode first
-    answer = tokenizer.decode(new_ids, skip_special_tokens=True).strip()
-    if answer:
-        return answer
+    if not new_ids:
+        return ("(model generated EOS immediately — question may be too vague)\n"
+                "  → Add more detail in the description field")
 
-    # Fallback: decode without stripping so you can see what was generated
-    raw = tokenizer.decode(new_ids, skip_special_tokens=False).strip()
-    if raw:
-        return f"[raw tokens] {raw}"
+    # Build set of token ids to remove (structural only, NOT [code])
+    strip_strings = {
+        START_TOKEN, END_TOKEN,
+        tokenizer.bos_token or "[BOS]",
+        tokenizer.eos_token or "[EOS]",
+        tokenizer.sep_token or "[SEP]",
+        tokenizer.pad_token or "[PAD]",
+    }
+    strip_ids = set()
+    for s in strip_strings:
+        ids = tokenizer.encode(s, add_special_tokens=False)
+        strip_ids.update(ids)
 
-    return "(no readable answer — model may need more training epochs)"
+    filtered = [t for t in new_ids if t not in strip_ids]
+
+    if not filtered:
+        return ("(model only generated structural tokens — question may be too vague)\n"
+                "  → Try a more specific question, e.g. "
+                "'how do i sort a list by key in python'")
+
+    # Decode the filtered ids — [code] will appear as literal text
+    answer = tokenizer.decode(filtered, skip_special_tokens=False).strip()
+
+    # Replace [code] with a readable note
+    answer = answer.replace("[code]", "[code snippet]")
+
+    return answer if answer else "(no readable answer generated)"
 
 
 # ─────────────────────────────────────────────────────────────────────────────

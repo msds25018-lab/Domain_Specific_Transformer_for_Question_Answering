@@ -1,81 +1,58 @@
-"""
-main.py
-
-Entry point for TRAINING the Domain-Specific Transformer Q&A model.
-
-Workflow:
-    python main.py                      # uses paths set in CONFIG below
-    python main.py --questions data/Questions.csv \
-                   --answers   data/Answers.csv   \
-                   --tags      data/Tags.csv       \
-                   --sample_size 5000
-
-After training completes:
-    - outputs/best_model.pt  (best checkpoint by val loss)
-    - outputs/last_model.pt  (checkpoint after last epoch)
-    - outputs/history.json   (per-epoch metrics)
-    - outputs/loss_curves.png / ppl.png / bleu.png
-
-For INFERENCE (no re-training):
-    python test_eval.py
-"""
+#this file is the main orchestrator of the whole pipeline
+#it does not call test_eval.py since that file is solely used to laod the ebst weight and perform inference
 
 import os
 import argparse
 import torch
 
-# ═══════════════════════════════════════════════════════════════════════════════
-#   CONFIGURATION  — edit these values before running
-# ═══════════════════════════════════════════════════════════════════════════════
+#the config below was initially supposed to be ina  seperate.py or text file but was placed here to prevent redundancy and
+#keep the number of files minimum
 CONFIG = {
 
-    # ── Dataset paths ──────────────────────────────────────────────────────────
-    # Point these at your extracted Kaggle SO dump files.
+    # path for dataset, placed in project directory locally for training
     "questions_path": "Questions.csv",
     "answers_path":   "Answers.csv",
-    "tags_path":      "Tags.csv",      # used to keep only Python questions
+    "tags_path":      "Tags.csv",      #later will be filters to python
 
-    # ── Tag filter ─────────────────────────────────────────────────────────────
-    # Only questions with this tag in Tags.csv are kept (domain-specific).
-    "filter_tag":     "python",
+    
+    "filter_tag":     "python", # this filter ensures the domain is only python
 
-    # ── Data sampling ──────────────────────────────────────────────────────────
-    # Max questions to load AFTER tag filtering.
-    # RTX 4050 (6 GB VRAM): 5000-8000 is comfortable at batch_size=16, max_len=256
-    # Lower to 2000-3000 if you get OOM errors.
-    "sample_size":    8000,
 
-    # ── Train / val / test split ratios ────────────────────────────────────────
+    "sample_size":    50000, # since gpu was used, the sampl is in 5-figure digits, 
+                             # 6-figure is also possible but takes a very significant amount of time to train   
+
+# bnelow are simple ratios/percentages for the training,testing and avalidation split
     "train_ratio":    0.80,
-    "val_ratio":      0.10,   # test = remaining 10 %
+    "val_ratio":      0.10,   
+    #test split isnt needed, since the remaining is automatically used in the script for test
 
-    # ── Tokenizer ──────────────────────────────────────────────────────────────
-    # "gpt2" is a good alternative — both are BPE tokenizers
-    "tokenizer_name": "openai-community/openai-gpt",
-    "max_len":        256,    # total tokens per sequence (question + answer)
+    
+    "tokenizer_name": "openai-community/openai-gpt", #used this as mentioned in the assignment instructions
+    "max_len":        256,    # for a sequence of inference, maximum tokens used
 
-    # ── Model architecture ─────────────────────────────────────────────────────
-    "d_model":        256,    # embedding / hidden dimension
+    # config for model architcture
+    "d_model":        384,    # embedding / hidden dimension
     "nhead":          8,      # attention heads  (d_model % nhead must == 0)
-    "num_layers":     4,      # number of transformer decoder blocks
-    "d_ff":           512,    # feed-forward inner dim (≥ d_model, typically 2×)
+    "num_layers":     6,      # number of transformer decoder blocks
+    "d_ff":           1024,    # feed-forward inner dim (≥ d_model, typically 2×)
     "dropout":        0.1,
 
-    # ── Training hyper-parameters ──────────────────────────────────────────────
-    "batch_size":     16,     # reduce to 8 if GPU runs out of memory
-    "epochs":         8,
-    "lr":             3e-4,
-    "weight_decay":   1e-2,
-    "es_patience":    3,      # EarlyStopping: epochs with no val-loss improvement
+    # training hyperparameters
+    "batch_size":     8,     # kept 8 since the local gpu is capable 
+    "epochs":         25,
+    "lr":             0.0001, #learning rate
+    "weight_decay":   0.01,  # weight decay is used to prevent overfitting by penalizing large weights
+    "es_patience":    6,      # this is for early stopping patience
 
-    # ── Misc ───────────────────────────────────────────────────────────────────
-    "seed":           42,
-    "output_dir":     "outputs",   # directory for checkpoints + graphs
+    "seed":           42, #ensuring randmization
+    "output_dir":     "outputs",   # outputs folder will be created and used to store outputs
 
 }
-# ═══════════════════════════════════════════════════════════════════════════════
 
 
+
+#below is a parser to prevent config values from being hardcoded as less as possible
+#it is still messy but works to rpevent repeatedly mentioning values
 def parse_args():
     parser = argparse.ArgumentParser(
         description="Train Domain-Specific Transformer Q&A model")
@@ -97,11 +74,11 @@ def parse_args():
     parser.add_argument("--output_dir",   default=None)
     return parser.parse_args()
 
-
+# even with aprser the word CONFIG is contantly used, it looks redundant but it was the ebst possible method available
+#at the moment
 def main():
     args = parse_args()
 
-    # Apply any CLI overrides on top of CONFIG
     if args.questions:              CONFIG["questions_path"] = args.questions
     if args.answers:                CONFIG["answers_path"]   = args.answers
     if args.tags:                   CONFIG["tags_path"]      = args.tags
@@ -115,27 +92,27 @@ def main():
     if args.num_layers  is not None: CONFIG["num_layers"]    = args.num_layers
     if args.output_dir:             CONFIG["output_dir"]     = args.output_dir
 
-    # ── Device ──────────────────────────────────────────────────────────────
+    # gpu check
     device = "cuda" if torch.cuda.is_available() else "cpu"
     if device == "cuda":
         name    = torch.cuda.get_device_name(0)
         vram_gb = torch.cuda.get_device_properties(0).total_memory / 1e9
         print(f"[main] GPU : {name}  ({vram_gb:.1f} GB VRAM)")
     else:
-        print("[main] No CUDA GPU detected — training on CPU (slow).")
+        print("[main] No CUDA GPU detected using CPU .")
 
     print("\n[main] Active configuration:")
     for k, v in CONFIG.items():
         print(f"  {k:<20s}: {v}")
     print()
 
-    # ── Imports ─────────────────────────────────────────────────────────────
+    # importing different files and their modules
     from data_utils import (init_tokenizer, init_collator,
                             load_and_merge, split_data, QADataset)
     from model import TransformerLM
     from train import Trainer
 
-    # ── 1. Load & preprocess data ────────────────────────────────────────────
+  #csvs loading and cleaning
     df = load_and_merge(
         questions_path = CONFIG["questions_path"],
         answers_path   = CONFIG["answers_path"],
@@ -154,16 +131,16 @@ def main():
     print(f"[main] Split — train: {len(train_df):,} | "
           f"val: {len(val_df):,} | test: {len(test_df):,}\n")
 
-    # ── 2. Tokenizer ─────────────────────────────────────────────────────────
+    # tokenizer called
     tokenizer = init_tokenizer(CONFIG["tokenizer_name"], CONFIG["max_len"])
     init_collator(tokenizer, CONFIG["max_len"])
 
-    # ── 3. Datasets ──────────────────────────────────────────────────────────
+    # dataset frmation for training
     train_ds = QADataset(train_df)
     val_ds   = QADataset(val_df)
     test_ds  = QADataset(test_df)
 
-    # ── 4. Model ─────────────────────────────────────────────────────────────
+    # calling model with congurations mentioned above
     model = TransformerLM(
         vocab_size   = len(tokenizer),
         d_model      = CONFIG["d_model"],
@@ -178,7 +155,7 @@ def main():
     print(f"[main] Model params: {model.count_parameters():,} "
           f"({model.count_parameters()/1e6:.2f} M)\n")
 
-    # ── 5. Train ─────────────────────────────────────────────────────────────
+    # training called, as youc ans ee the config mentioned is using configs froma bove
     trainer = Trainer(
         model         = model,
         tokenizer     = tokenizer,
@@ -196,7 +173,7 @@ def main():
         weight_decay  = CONFIG["weight_decay"],
     )
     trainer.train()
-
+# prininting to see progress or whats happening
     print(f"\n[main] Done!")
     print(f"  Best checkpoint → {CONFIG['output_dir']}/best_model.pt")
     print(f"  Graphs          → {CONFIG['output_dir']}/")
